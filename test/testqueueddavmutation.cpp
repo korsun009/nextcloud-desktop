@@ -138,6 +138,38 @@ private Q_SLOTS:
         QCOMPARE(requests.at(2).rawHeader("OCS-APIRequest"), QByteArray("true"));
     }
 
+    void conflictUsesLegacyOnlyOnExplicitModeChange_data()
+    {
+        QTest::addColumn<QString>("code");
+        QTest::addColumn<QueuedDavMutationJob::Outcome>("expected");
+        QTest::newRow("mode-changed") << u"operation_mode_changed"_s << QueuedDavMutationJob::Outcome::UseLegacy;
+        QTest::newRow("id-conflict") << u"request_id_conflict"_s << QueuedDavMutationJob::Outcome::SynchronousResult;
+        QTest::newRow("empty-response") << QString() << QueuedDavMutationJob::Outcome::SynchronousResult;
+    }
+
+    void conflictUsesLegacyOnlyOnExplicitModeChange()
+    {
+        QFETCH(QString, code);
+        QFETCH(QueuedDavMutationJob::Outcome, expected);
+        FakeFolder folder(FileInfo::A12_B12_C12_S12());
+        auto requests = QList<QNetworkRequest>();
+        folder.setServerOverride([&](auto op, const auto &req, QIODevice *) -> QNetworkReply * {
+            requests.append(req);
+            if (req.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray() == "OPTIONS") {
+                return discoveryReply(op, req, "server");
+            }
+            const auto body = code.isEmpty() ? QJsonDocument() : QJsonDocument(QJsonObject{{u"code"_s, code}});
+            return new FakeJsonReply(op, req, nullptr, 409, body);
+        });
+        auto *job = new QueuedDavMutationJob(folder.account(), "DELETE", u"/A/a1"_s, QNetworkRequest(), "00004721ocinstance", this);
+        auto completed = QSignalSpy(job, &QueuedDavMutationJob::completed);
+        job->start();
+        QTRY_COMPARE_EQ(completed.size(), 1);
+        QCOMPARE(completed.first().first().value<QueuedDavMutationJob::Outcome>(), expected);
+        QCOMPARE(requests.size(), 2);
+        QCOMPARE(requests.last().rawHeader("Prefer"), QByteArray("respond-async"));
+    }
+
     void lostReceiptRecoversByRequestIdWithoutAnotherMutation_data()
     {
         QTest::addColumn<int>("sourceStatus");

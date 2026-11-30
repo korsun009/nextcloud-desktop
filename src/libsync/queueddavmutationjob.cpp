@@ -31,6 +31,7 @@ constexpr auto fileIdHeader = "X-NC-Operation-File-Id";
 constexpr auto requestTimeout = 10000;
 constexpr auto pollInterval = 1000;
 constexpr auto pollDeadline = 120000;
+constexpr auto maxModeResponseLength = 1024;
 constexpr auto acceptedStatus = 202;
 constexpr auto finalDavCreationStatus = 201;
 constexpr auto finalDavNoContentStatus = 204;
@@ -39,6 +40,7 @@ constexpr auto jsonSuccessStatus = 200;
 constexpr auto clientErrorStatus = 400;
 constexpr auto notFoundStatus = 404;
 constexpr auto requestTimeoutStatus = 408;
+constexpr auto conflictStatus = 409;
 constexpr auto tooManyRequestsStatus = 429;
 constexpr auto serverErrorStatus = 500;
 constexpr auto notImplementedStatus = 501;
@@ -218,7 +220,7 @@ bool QueuedDavMutationJob::retryPoll()
 
 bool QueuedDavMutationJob::complete(Outcome outcome)
 {
-    if (!_submissionId.isEmpty() && (outcome == Outcome::Succeeded || outcome == Outcome::Failed || outcome == Outcome::SynchronousResult)) {
+    if (!_submissionId.isEmpty() && outcome != Outcome::Unconfirmed) {
         auto settings = QSettings(settingsPath(), QSettings::IniFormat);
         settings.remove(_settingsKey);
         settings.sync();
@@ -271,6 +273,11 @@ bool QueuedDavMutationJob::finished()
     }
 
     if (_phase == Phase::Submit) {
+        if (httpStatus == conflictStatus
+            && QJsonDocument::fromJson(reply()->peek(maxModeResponseLength)).object().value(u"code"_s).toString() == u"operation_mode_changed") {
+            // The server changed mode after discovery and declined this request before writing anything.
+            return complete(Outcome::UseLegacy);
+        }
         if (httpStatus == finalDavCreationStatus || httpStatus == finalDavNoContentStatus || httpStatus == finalDavMultiStatus
             || (httpStatus >= clientErrorStatus && httpStatus < serverErrorStatus && httpStatus != requestTimeoutStatus && httpStatus != tooManyRequestsStatus)) {
             return complete(Outcome::SynchronousResult);
