@@ -182,6 +182,8 @@ protected:
      */
     virtual bool finished() = 0;
 
+    virtual bool automaticRetriesEnabled() const { return true; }
+
     /** Called on timeout.
      *
      * The default implementation aborts the reply.

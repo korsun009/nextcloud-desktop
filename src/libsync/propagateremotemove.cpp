@@ -8,6 +8,7 @@
 #include "propagatorjobs.h"
 #include "owncloudpropagator_p.h"
 #include "account.h"
+#include "queueddavmutationjob.h"
 #include "common/syncjournalfilerecord.h"
 #include "filesystem.h"
 #include "common/filesystembase.h"
@@ -172,14 +173,50 @@ void PropagateRemoteMove::start()
     }
     qCDebug(lcPropagateRemoteMove) << remoteSource << remoteDestination;
 
-    _job = new MoveJob(propagator()->account(), remoteSource, remoteDestination, this);
-    connect(_job.data(), &MoveJob::finishedSignal, this, &PropagateRemoteMove::slotMoveJobFinished);
     propagator()->_activeJobList.append(this);
+    if (QueuedDavMutationJob::enabled() && !_item->isEncrypted() && _item->_encryptedFileName.isEmpty()) {
+        auto request = QNetworkRequest();
+        request.setRawHeader("Destination", QUrl::toPercentEncoding(remoteDestination, "/"));
+        _queuedJob = new QueuedDavMutationJob(propagator()->account(), "MOVE", remoteSource, request, _item->_fileId, this);
+        connect(_queuedJob.data(), &QueuedDavMutationJob::completed, this, [this, remoteSource, remoteDestination](auto outcome) {
+            using Outcome = QueuedDavMutationJob::Outcome;
+            if (outcome == Outcome::UseLegacy) {
+                startLegacyMove(remoteSource, remoteDestination);
+                return;
+            }
+            if (outcome == Outcome::SynchronousResult) {
+                onMoveJobFinished(_queuedJob);
+                return;
+            }
+            propagator()->_activeJobList.removeOne(this);
+            _item->_responseTimeStamp = _queuedJob->responseTimestamp();
+            _item->_requestId = _queuedJob->requestId();
+            if (outcome == Outcome::Succeeded) {
+                _item->_httpErrorCode = HttpErrorCodeSuccessCreated;
+                finalize();
+                return;
+            }
+            done(outcome == Outcome::Unconfirmed ? SyncFileItem::SoftError : SyncFileItem::NormalError,
+                _queuedJob->operationError(), ErrorCategory::GenericError);
+        });
+        _queuedJob->start();
+        return;
+    }
+    startLegacyMove(remoteSource, remoteDestination);
+}
+
+void PropagateRemoteMove::startLegacyMove(const QString &source, const QString &destination)
+{
+    _job = new MoveJob(propagator()->account(), source, destination, this);
+    connect(_job.data(), &MoveJob::finishedSignal, this, &PropagateRemoteMove::slotMoveJobFinished);
     _job->start();
 }
 
 void PropagateRemoteMove::abort(PropagatorJob::AbortType abortType)
 {
+    if (_queuedJob) {
+        _queuedJob->cancel();
+    }
     if (_job && _job->reply()) {
         _job->reply()->abort();
     }
@@ -191,14 +228,19 @@ void PropagateRemoteMove::abort(PropagatorJob::AbortType abortType)
 
 void PropagateRemoteMove::slotMoveJobFinished()
 {
+    onMoveJobFinished(_job);
+}
+
+void PropagateRemoteMove::onMoveJobFinished(AbstractNetworkJob *job)
+{
     propagator()->_activeJobList.removeOne(this);
 
-    ASSERT(_job);
+    ASSERT(job);
 
-    QNetworkReply::NetworkError err = _job->reply()->error();
-    _item->_httpErrorCode = _job->reply()->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    _item->_responseTimeStamp = _job->responseTimestamp();
-    _item->_requestId = _job->requestId();
+    QNetworkReply::NetworkError err = job->reply()->error();
+    _item->_httpErrorCode = job->reply()->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    _item->_responseTimeStamp = job->responseTimestamp();
+    _item->_requestId = job->requestId();
 
     if (err != QNetworkReply::NoError) {
         SyncFileItem::Status status = classifyError(err, _item->_httpErrorCode,
@@ -210,11 +252,11 @@ void PropagateRemoteMove::slotMoveJobFinished()
         auto permissionsHandler = FileSystem::FilePermissionsRestore{oldFile.absolutePath(), FileSystem::FolderPermissions::ReadWrite};
         if (!file.rename(filePathOriginal)) {
             qCWarning(lcPropagateRemoteMove) << "Could not MOVE file" << filePathOriginal << " to" << filePath
-                                             << " with error:" << _job->errorString() << " and failed to restore it !";
+                                             << " with error:" << job->errorString() << " and failed to restore it !";
         } else {
             qCWarning(lcPropagateRemoteMove)
                 << "Could not MOVE file" << filePathOriginal << " to" << filePath
-                << " with error:" << _job->errorString() << " and successfully restored it.";
+                << " with error:" << job->errorString() << " and successfully restored it.";
 
             auto restoredItem = *_item;
             restoredItem._renameTarget = _item->_originalFile;
@@ -228,7 +270,7 @@ void PropagateRemoteMove::slotMoveJobFinished()
             }
         }
 
-        done(status, _job->errorString(), ErrorCategory::GenericError);
+        done(status, job->errorString(), ErrorCategory::GenericError);
         return;
     }
 
@@ -239,7 +281,7 @@ void PropagateRemoteMove::slotMoveJobFinished()
         done(SyncFileItem::NormalError,
             tr("Wrong HTTP code returned by server. Expected 201, but received \"%1 %2\".")
                 .arg(_item->_httpErrorCode)
-                .arg(_job->reply()->attribute(QNetworkRequest::HttpReasonPhraseAttribute).toString()), ErrorCategory::GenericError);
+                .arg(job->reply()->attribute(QNetworkRequest::HttpReasonPhraseAttribute).toString()), ErrorCategory::GenericError);
         return;
     }
 

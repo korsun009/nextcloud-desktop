@@ -1,0 +1,197 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "account.h"
+#include "configfile.h"
+#include "queueddavmutationjob.h"
+#include "syncenginetestutils.h"
+
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QTemporaryDir>
+#include <QTest>
+#include <QUuid>
+
+#include <memory>
+
+using namespace OCC;
+using namespace Qt::StringLiterals;
+
+namespace {
+constexpr auto queueHeader = "X-NC-Operation-Queue";
+constexpr auto modeHeader = "X-NC-Operation-Mode";
+constexpr auto requestIdHeader = "X-NC-Operation-Request-Id";
+constexpr auto batchId = "ab1234567890abcdab1234567890abcd";
+constexpr auto batchPath = "/owncloud/ocs/v2.php/apps/files/api/v1/operation-batches/ab1234567890abcdab1234567890abcd";
+
+QJsonDocument response(const QString &status, const QString &error = {})
+{
+    return QJsonDocument(QJsonObject{{u"ocs"_s, QJsonObject{
+        {u"meta"_s, QJsonObject{{u"status"_s, u"ok"_s}}},
+        {u"data"_s, QJsonObject{{u"id"_s, QString::fromLatin1(batchId)},
+            {u"entries"_s, QJsonArray{QJsonObject{{u"ordinal"_s, 0}, {u"status"_s, status}, {u"error"_s, error}}}}}}
+    }}});
+}
+
+FakeJsonReply *discoveryReply(QNetworkAccessManager::Operation op, const QNetworkRequest &req, const QByteArray &mode)
+{
+    auto *reply = new FakeJsonReply(op, req, nullptr, 200);
+    reply->setRawHeader(queueHeader, "1");
+    reply->setRawHeader(modeHeader, mode);
+    return reply;
+}
+}
+
+class TestQueuedDavMutation : public QObject
+{
+    Q_OBJECT
+
+private Q_SLOTS:
+    void init()
+    {
+        _config = std::make_unique<QTemporaryDir>();
+        QVERIFY(_config->isValid());
+        QVERIFY(ConfigFile::setConfDir(_config->path()));
+    }
+
+    void discoveryDecidesWhetherToSubmit_data()
+    {
+        QTest::addColumn<int>("httpStatus");
+        QTest::addColumn<QByteArray>("mode");
+        QTest::addColumn<QueuedDavMutationJob::Outcome>("expected");
+        QTest::newRow("client-mode") << 200 << QByteArray("client") << QueuedDavMutationJob::Outcome::UseLegacy;
+        QTest::newRow("legacy-server") << 200 << QByteArray() << QueuedDavMutationJob::Outcome::UseLegacy;
+        QTest::newRow("service-unavailable") << 503 << QByteArray() << QueuedDavMutationJob::Outcome::Failed;
+    }
+
+    void discoveryDecidesWhetherToSubmit()
+    {
+        QFETCH(int, httpStatus);
+        QFETCH(QByteArray, mode);
+        QFETCH(QueuedDavMutationJob::Outcome, expected);
+        FakeFolder folder(FileInfo::A12_B12_C12_S12());
+        auto requests = QList<QNetworkRequest>();
+        folder.setServerOverride([&](auto op, const auto &req, QIODevice *) -> QNetworkReply * {
+            requests.append(req);
+            return mode.isEmpty() ? new FakeJsonReply(op, req, nullptr, httpStatus) : discoveryReply(op, req, mode);
+        });
+        auto *job = new QueuedDavMutationJob(folder.account(), "DELETE", u"/A/a1"_s, QNetworkRequest(), "00004721ocinstance", this);
+        auto completed = QSignalSpy(job, &QueuedDavMutationJob::completed);
+        job->start();
+        QTRY_COMPARE_EQ(completed.size(), 1);
+        QCOMPARE(completed.first().first().value<QueuedDavMutationJob::Outcome>(), expected);
+        QCOMPARE(requests.size(), 1);
+        QCOMPARE(requests.first().attribute(QNetworkRequest::CustomVerbAttribute).toByteArray(), QByteArray("OPTIONS"));
+        QCOMPARE(requests.first().rawHeader(queueHeader), QByteArray("1"));
+        QVERIFY(requests.first().rawHeader(requestIdHeader).isEmpty());
+    }
+
+    void acceptedIsPolledToWorkerSuccess_data()
+    {
+        QTest::addColumn<QByteArray>("location");
+        QTest::addColumn<bool>("usesLookup");
+        QTest::newRow("relative-location") << QByteArray(batchPath) << false;
+        QTest::newRow("foreign-location") << QByteArray("https://wrong.example") + batchPath << true;
+    }
+
+    void acceptedIsPolledToWorkerSuccess()
+    {
+        QFETCH(QByteArray, location);
+        QFETCH(bool, usesLookup);
+        FakeFolder folder(FileInfo::A12_B12_C12_S12());
+        folder.account()->setUrl(QUrl(u"http://localhost/owncloud"_s));
+        auto requests = QList<QNetworkRequest>();
+        auto pollCount = 0;
+        folder.setServerOverride([&](auto op, const auto &req, QIODevice *) -> QNetworkReply * {
+            requests.append(req);
+            const auto verb = req.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray();
+            if (verb == "OPTIONS") {
+                return discoveryReply(op, req, "server");
+            }
+            if (verb == "MOVE") {
+                auto *reply = new FakeJsonReply(op, req, nullptr, 202);
+                reply->setRawHeader("Location", location);
+                return reply;
+            }
+            return new FakeJsonReply(op, req, nullptr, 200, response(++pollCount == 1 ? u"running"_s : u"succeeded"_s));
+        });
+        auto mutation = QNetworkRequest();
+        mutation.setRawHeader("Destination", "/remote.php/dav/files/test/A/a2");
+        auto *job = new QueuedDavMutationJob(folder.account(), "MOVE", u"/A/a1"_s, mutation, "00004721ocinstance", this);
+        auto completed = QSignalSpy(job, &QueuedDavMutationJob::completed);
+        job->start();
+        QTRY_COMPARE_EQ(pollCount, 1);
+        QCOMPARE(completed.size(), 0);
+        QTRY_COMPARE_EQ(completed.size(), 1);
+        QCOMPARE(completed.first().first().value<QueuedDavMutationJob::Outcome>(), QueuedDavMutationJob::Outcome::Succeeded);
+        QCOMPARE(requests.size(), 4);
+        QCOMPARE(requests.at(1).rawHeader("Prefer"), QByteArray("respond-async"));
+        QCOMPARE(requests.at(1).rawHeader(queueHeader), QByteArray("1"));
+        QCOMPARE(requests.at(1).rawHeader("X-NC-Operation-File-Id"), QByteArray("4721"));
+        const auto id = QString::fromLatin1(requests.at(1).rawHeader(requestIdHeader));
+        QVERIFY(!QUuid::fromString(id).isNull());
+        QCOMPARE(requests.at(2).url().host(), u"localhost"_s);
+        QCOMPARE(requests.at(2).url().path(), usesLookup ? u"/owncloud/ocs/v2.php/apps/files/api/v1/operation-batches/request/"_s + id : QString::fromLatin1(batchPath));
+        QCOMPARE(requests.at(2).rawHeader("OCS-APIRequest"), QByteArray("true"));
+    }
+
+    void lostReceiptRecoversByRequestIdWithoutAnotherMutation_data()
+    {
+        QTest::addColumn<int>("sourceStatus");
+        QTest::addColumn<QueuedDavMutationJob::Outcome>("expected");
+        QTest::newRow("source-removed") << 404 << QueuedDavMutationJob::Outcome::Succeeded;
+        QTest::newRow("source-reappeared") << 200 << QueuedDavMutationJob::Outcome::Failed;
+    }
+
+    void lostReceiptRecoversByRequestIdWithoutAnotherMutation()
+    {
+        QFETCH(int, sourceStatus);
+        QFETCH(QueuedDavMutationJob::Outcome, expected);
+        FakeFolder folder(FileInfo::A12_B12_C12_S12());
+        auto requests = QList<QNetworkRequest>();
+        bool resumed = false;
+        folder.setServerOverride([&](auto op, const auto &req, QIODevice *) -> QNetworkReply * {
+            requests.append(req);
+            const auto verb = req.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray();
+            if (verb == "OPTIONS") {
+                return discoveryReply(op, req, "server");
+            }
+            if (op == QNetworkAccessManager::DeleteOperation || verb == "DELETE") {
+                return new FakeJsonReply(op, req, nullptr, 0);
+            }
+            if (op == QNetworkAccessManager::HeadOperation) {
+                return new FakeJsonReply(op, req, nullptr, sourceStatus);
+            }
+            return new FakeJsonReply(op, req, nullptr, resumed ? 200 : 404, response(u"succeeded"_s));
+        });
+        auto makeJob = [&] {
+            return new QueuedDavMutationJob(folder.account(), "DELETE", u"/A/a1"_s, QNetworkRequest(), "00004721ocinstance", this);
+        };
+        auto *first = makeJob();
+        first->start();
+        QTRY_COMPARE_EQ(requests.size(), 3);
+        const auto id = QString::fromLatin1(requests.at(1).rawHeader(requestIdHeader));
+        QVERIFY(!id.isEmpty());
+        QVERIFY(requests.at(2).url().path().endsWith(u"/operation-batches/request/"_s + id));
+        first->cancel();
+
+        resumed = true;
+        auto *second = makeJob();
+        auto completed = QSignalSpy(second, &QueuedDavMutationJob::completed);
+        second->start();
+        QTRY_COMPARE_EQ(completed.size(), 1);
+        QCOMPARE(completed.first().first().value<QueuedDavMutationJob::Outcome>(), expected);
+        QCOMPARE(requests.size(), 5);
+        QCOMPARE(requests.at(3).url(), requests.at(2).url());
+        QCOMPARE(requests.last().url(), requests.at(1).url());
+    }
+
+private:
+    std::unique_ptr<QTemporaryDir> _config;
+};
+
+QTEST_GUILESS_MAIN(TestQueuedDavMutation)
+#include "testqueueddavmutation.moc"
