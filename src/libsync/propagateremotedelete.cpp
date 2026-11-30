@@ -174,7 +174,11 @@ void PropagateRemoteDelete::finalize()
         return;
     }
 
-    propagator()->_journal->commit("Remote Remove");
+    const auto committed = propagator()->_journal->tryCommit("Remote Remove");
+    if (_queuedJob && !_queuedJob->confirmJournalCommit(committed)) {
+        done(SyncFileItem::FatalError, tr("Error writing metadata to the database"), ErrorCategory::GenericError);
+        return;
+    }
 
     done(SyncFileItem::Success, {}, ErrorCategory::NoError);
 }

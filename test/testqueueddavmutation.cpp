@@ -11,8 +11,10 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QSettings>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QUrlQuery>
 #include <QUuid>
 
 #include <memory>
@@ -122,11 +124,25 @@ private Q_SLOTS:
         mutation.setRawHeader("Destination", "/remote.php/dav/files/test/A/a2");
         auto *job = new QueuedDavMutationJob(folder.account(), "MOVE", u"/A/a1"_s, mutation, "00004721ocinstance", this);
         auto completed = QSignalSpy(job, &QueuedDavMutationJob::completed);
+        auto receiptSavedBeforeAcknowledgement = false;
+        auto receiptHeldAfterFailedCommit = false;
+        auto receiptClearedAfterAcknowledgement = false;
+        connect(job, &QueuedDavMutationJob::completed, this, [&, job](auto) {
+            QSettings pending(_config->filePath(u"pending-dav-operations.ini"_s), QSettings::IniFormat);
+            receiptSavedBeforeAcknowledgement = pending.allKeys().size() == 1;
+            receiptHeldAfterFailedCommit = !job->confirmJournalCommit(false) && pending.allKeys().size() == 1;
+            job->confirmJournalCommit(true);
+            pending.sync();
+            receiptClearedAfterAcknowledgement = pending.allKeys().isEmpty();
+        });
         job->start();
         QTRY_COMPARE_EQ(pollCount, 1);
         QCOMPARE(completed.size(), 0);
         QTRY_COMPARE_EQ(completed.size(), 1);
         QCOMPARE(completed.first().first().value<QueuedDavMutationJob::Outcome>(), QueuedDavMutationJob::Outcome::Succeeded);
+        QVERIFY(receiptSavedBeforeAcknowledgement);
+        QVERIFY(receiptHeldAfterFailedCommit);
+        QVERIFY(receiptClearedAfterAcknowledgement);
         QCOMPARE(requests.size(), 4);
         QCOMPARE(requests.at(1).rawHeader("Prefer"), QByteArray("respond-async"));
         QCOMPARE(requests.at(1).rawHeader(queueHeader), QByteArray("1"));
@@ -136,6 +152,7 @@ private Q_SLOTS:
         QCOMPARE(requests.at(2).url().host(), u"localhost"_s);
         QCOMPARE(requests.at(2).url().path(), usesLookup ? u"/owncloud/ocs/v2.php/apps/files/api/v1/operation-batches/request/"_s + id : QString::fromLatin1(batchPath));
         QCOMPARE(requests.at(2).rawHeader("OCS-APIRequest"), QByteArray("true"));
+        QCOMPARE(QUrlQuery(requests.at(2).url()).queryItemValue(u"format"_s), u"json"_s);
     }
 
     void conflictUsesLegacyOnlyOnExplicitModeChange_data()
@@ -208,6 +225,7 @@ private Q_SLOTS:
         const auto id = QString::fromLatin1(requests.at(1).rawHeader(requestIdHeader));
         QVERIFY(!id.isEmpty());
         QVERIFY(requests.at(2).url().path().endsWith(u"/operation-batches/request/"_s + id));
+        QCOMPARE(QUrlQuery(requests.at(2).url()).queryItemValue(u"format"_s), u"json"_s);
         first->cancel();
 
         resumed = true;
@@ -220,6 +238,50 @@ private Q_SLOTS:
         QCOMPARE(requests.at(3).url(), requests.at(2).url());
         QCOMPARE(requests.last().url(), requests.at(1).url());
     }
+
+#ifdef Q_OS_WIN
+    void rollbackOnlyWhenServerConfirmsFailure_data()
+    {
+        QTest::addColumn<QString>("workerStatus");
+        QTest::addColumn<bool>("restoreOriginalName");
+        QTest::newRow("conflict") << u"conflict"_s << true;
+        QTest::newRow("uncertain") << u"uncertain"_s << false;
+    }
+
+    void rollbackOnlyWhenServerConfirmsFailure()
+    {
+        QFETCH(QString, workerStatus);
+        QFETCH(bool, restoreOriginalName);
+        QueuedDavMutationJob::enableInDesktopApplication();
+        FakeFolder folder(FileInfo::A12_B12_C12_S12());
+        folder.account()->setUrl(QUrl(u"http://localhost/owncloud"_s));
+        auto submissions = 0;
+        folder.setServerOverride([&](auto op, const auto &req, QIODevice *) -> QNetworkReply * {
+            const auto verb = req.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray();
+            if (verb == "OPTIONS") {
+                return discoveryReply(op, req, "server");
+            }
+            if (verb == "MOVE") {
+                ++submissions;
+                auto *reply = new FakeJsonReply(op, req, nullptr, 202);
+                reply->setRawHeader("Location", batchPath);
+                return reply;
+            }
+            if (req.url().path() == QString::fromLatin1(batchPath)) {
+                return new FakeJsonReply(op, req, nullptr, 200, response(workerStatus, u"operation_conflict"_s));
+            }
+            return nullptr;
+        });
+        folder.localModifier().rename(u"A/a1"_s, u"A/renamed"_s);
+        folder.syncOnce();
+        QCOMPARE(submissions, 1);
+        auto local = folder.currentLocalState();
+        QCOMPARE(local.find(u"A/a1"_s) != nullptr, restoreOriginalName);
+        QCOMPARE(local.find(u"A/renamed"_s) != nullptr, !restoreOriginalName);
+        QVERIFY(folder.currentRemoteState().find(u"A/a1"_s));
+        QVERIFY(!folder.currentRemoteState().find(u"A/renamed"_s));
+    }
+#endif
 
 private:
     std::unique_ptr<QTemporaryDir> _config;

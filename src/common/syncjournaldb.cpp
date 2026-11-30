@@ -274,17 +274,18 @@ void SyncJournalDb::startTransaction()
     }
 }
 
-void SyncJournalDb::commitTransaction()
+bool SyncJournalDb::commitTransaction()
 {
     if (_transaction == 1) {
         if (!_db.commit()) {
             qCWarning(lcDb) << "ERROR committing to the database:" << _db.error();
-            return;
+            return false;
         }
         _transaction = 0;
     } else {
         qCDebug(lcDb) << "No database Transaction to commit";
     }
+    return true;
 }
 
 bool SyncJournalDb::sqlFail(const QString &log, const SqlQuery &query)
@@ -3292,8 +3293,13 @@ SyncJournalDb::PinStateInterface SyncJournalDb::internalPinStates()
 
 void SyncJournalDb::commit(const QString &context, bool startTrans)
 {
+    tryCommit(context, startTrans);
+}
+
+bool SyncJournalDb::tryCommit(const QString &context, bool startTrans)
+{
     QMutexLocker lock(&_mutex);
-    commitInternal(context, startTrans);
+    return commitInternal(context, startTrans);
 }
 
 void SyncJournalDb::commitIfNeededAndStartNewTransaction(const QString &context)
@@ -3318,14 +3324,15 @@ bool SyncJournalDb::isOpen()
     return _db.isOpen();
 }
 
-void SyncJournalDb::commitInternal(const QString &context, bool startTrans)
+bool SyncJournalDb::commitInternal(const QString &context, bool startTrans)
 {
     qCDebug(lcDb) << "Transaction commit" << context << (startTrans ? "and starting new transaction" : "");
-    commitTransaction();
+    const auto committed = commitTransaction();
 
     if (startTrans) {
         startTransaction();
     }
+    return committed;
 }
 
 SyncJournalDb::~SyncJournalDb()

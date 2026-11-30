@@ -196,8 +196,11 @@ void PropagateRemoteMove::start()
                 finalize();
                 return;
             }
-            done(outcome == Outcome::Unconfirmed ? SyncFileItem::SoftError : SyncFileItem::NormalError,
-                _queuedJob->operationError(), ErrorCategory::GenericError);
+            if (outcome == Outcome::Unconfirmed) {
+                done(SyncFileItem::SoftError, _queuedJob->operationError(), ErrorCategory::GenericError);
+                return;
+            }
+            failAndRestoreLocalMove(SyncFileItem::NormalError, _queuedJob->operationError());
         });
         _queuedJob->start();
         return;
@@ -243,34 +246,9 @@ void PropagateRemoteMove::onMoveJobFinished(AbstractNetworkJob *job)
     _item->_requestId = job->requestId();
 
     if (err != QNetworkReply::NoError) {
-        SyncFileItem::Status status = classifyError(err, _item->_httpErrorCode,
+        const auto status = classifyError(err, _item->_httpErrorCode,
             &propagator()->_anotherSyncNeeded);
-        const auto filePath = propagator()->fullLocalPath(_item->_renameTarget);
-        const auto filePathOriginal = propagator()->fullLocalPath(_item->_originalFile);
-        const auto oldFile = QFileInfo{filePathOriginal};
-        QFile file(filePath);
-        auto permissionsHandler = FileSystem::FilePermissionsRestore{oldFile.absolutePath(), FileSystem::FolderPermissions::ReadWrite};
-        if (!file.rename(filePathOriginal)) {
-            qCWarning(lcPropagateRemoteMove) << "Could not MOVE file" << filePathOriginal << " to" << filePath
-                                             << " with error:" << job->errorString() << " and failed to restore it !";
-        } else {
-            qCWarning(lcPropagateRemoteMove)
-                << "Could not MOVE file" << filePathOriginal << " to" << filePath
-                << " with error:" << job->errorString() << " and successfully restored it.";
-
-            auto restoredItem = *_item;
-            restoredItem._renameTarget = _item->_originalFile;
-            const auto result = propagator()->updateMetadata(restoredItem);
-            if (!result) {
-                done(SyncFileItem::FatalError, tr("Error updating metadata: %1").arg(result.error()), ErrorCategory::GenericError);
-                return;
-            } else if (*result == Vfs::ConvertToPlaceholderResult::Locked) {
-                done(SyncFileItem::SoftError, tr("The file %1 is currently in use").arg(restoredItem._file), ErrorCategory::GenericError);
-                return;
-            }
-        }
-
-        done(status, job->errorString(), ErrorCategory::GenericError);
+        failAndRestoreLocalMove(status, job->errorString());
         return;
     }
 
@@ -286,6 +264,36 @@ void PropagateRemoteMove::onMoveJobFinished(AbstractNetworkJob *job)
     }
 
     finalize();
+}
+
+void PropagateRemoteMove::failAndRestoreLocalMove(SyncFileItem::Status status, const QString &message)
+{
+    const auto filePath = propagator()->fullLocalPath(_item->_renameTarget);
+    const auto filePathOriginal = propagator()->fullLocalPath(_item->_originalFile);
+    const auto oldFile = QFileInfo{filePathOriginal};
+    QFile file(filePath);
+    auto permissionsHandler = FileSystem::FilePermissionsRestore{oldFile.absolutePath(), FileSystem::FolderPermissions::ReadWrite};
+    if (!file.rename(filePathOriginal)) {
+        qCWarning(lcPropagateRemoteMove) << "Could not MOVE file" << filePathOriginal << " to" << filePath
+                                         << " with error:" << message << " and failed to restore it !";
+    } else {
+        qCWarning(lcPropagateRemoteMove)
+            << "Could not MOVE file" << filePathOriginal << " to" << filePath
+            << " with error:" << message << " and successfully restored it.";
+
+        auto restoredItem = *_item;
+        restoredItem._renameTarget = _item->_originalFile;
+        const auto result = propagator()->updateMetadata(restoredItem);
+        if (!result) {
+            done(SyncFileItem::FatalError, tr("Error updating metadata: %1").arg(result.error()), ErrorCategory::GenericError);
+            return;
+        } else if (*result == Vfs::ConvertToPlaceholderResult::Locked) {
+            done(SyncFileItem::SoftError, tr("The file %1 is currently in use").arg(restoredItem._file), ErrorCategory::GenericError);
+            return;
+        }
+    }
+
+    done(status, message, ErrorCategory::GenericError);
 }
 
 void PropagateRemoteMove::finalize()
@@ -355,7 +363,11 @@ void PropagateRemoteMove::finalize()
         }
     }
 
-    propagator()->_journal->commit("Remote Rename");
+    const auto committed = propagator()->_journal->tryCommit("Remote Rename");
+    if (_queuedJob && !_queuedJob->confirmJournalCommit(committed)) {
+        done(SyncFileItem::FatalError, tr("Error writing metadata to the database"), ErrorCategory::GenericError);
+        return;
+    }
     done(SyncFileItem::Success, {}, ErrorCategory::NoError);
 }
 

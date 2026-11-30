@@ -16,6 +16,7 @@
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QSettings>
+#include <QUrlQuery>
 #include <QUuid>
 
 using namespace Qt::StringLiterals;
@@ -164,6 +165,18 @@ QString QueuedDavMutationJob::operationError() const
     return _operationError;
 }
 
+bool QueuedDavMutationJob::confirmJournalCommit(bool committed)
+{
+    if (_needSuccessAck) {
+        if (!committed) {
+            return false;
+        }
+        clearSubmissionId();
+        _needSuccessAck = false;
+    }
+    return true;
+}
+
 bool QueuedDavMutationJob::automaticRetriesEnabled() const
 {
     // A closed connection after submission is ambiguous. Recovery uses the read-only request lookup.
@@ -200,7 +213,12 @@ void QueuedDavMutationJob::poll()
     request.setRawHeader("Accept", "application/json");
 
     const auto lookupUrl = makeAccountUrl(QString::fromLatin1(batchEndpoint) + u"/request/"_s + QString::fromLatin1(_submissionId));
-    sendRequest("GET", _statusUrl.isEmpty() ? lookupUrl : _statusUrl, request);
+    auto url = _statusUrl.isEmpty() ? lookupUrl : _statusUrl;
+    // AccessManager normalizes Accept, so request the JSON representation explicitly.
+    QUrlQuery query;
+    query.addQueryItem(u"format"_s, u"json"_s);
+    url.setQuery(query);
+    sendRequest("GET", url, request);
 }
 
 void QueuedDavMutationJob::verifyRecoveredSource()
@@ -220,16 +238,26 @@ bool QueuedDavMutationJob::retryPoll()
 
 bool QueuedDavMutationJob::complete(Outcome outcome)
 {
-    if (!_submissionId.isEmpty() && outcome != Outcome::Unconfirmed) {
-        auto settings = QSettings(settingsPath(), QSettings::IniFormat);
-        settings.remove(_settingsKey);
-        settings.sync();
+    if (outcome == Outcome::Succeeded) {
+        // The propagator confirms its journal update before removing this receipt.
+        _needSuccessAck = true;
+    } else if (!_submissionId.isEmpty() && outcome != Outcome::Unconfirmed) {
+        clearSubmissionId();
     }
     if (outcome == Outcome::Unconfirmed) {
         _operationError = tr("Could not confirm the result of the pending server operation.");
     }
     Q_EMIT completed(outcome);
     return true;
+}
+
+void QueuedDavMutationJob::clearSubmissionId()
+{
+    auto settings = QSettings(settingsPath(), QSettings::IniFormat);
+    if (settings.value(_settingsKey).toByteArray() == _submissionId) {
+        settings.remove(_settingsKey);
+        settings.sync();
+    }
 }
 
 QUrl QueuedDavMutationJob::validateStatusLocation(const QByteArray &location) const

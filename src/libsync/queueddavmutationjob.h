@@ -25,6 +25,7 @@ public:
 
     void start() override;
     void cancel();
+    bool confirmJournalCommit(bool committed);
     [[nodiscard]] QString operationError() const;
 
 Q_SIGNALS:
@@ -42,6 +43,7 @@ private:
     void verifyRecoveredSource();
     bool retryPoll();
     bool complete(Outcome outcome);
+    void clearSubmissionId();
     [[nodiscard]] QUrl validateStatusLocation(const QByteArray &location) const;
 
     const QByteArray _verb;
@@ -56,6 +58,7 @@ private:
     Phase _phase = Phase::Discovery;
     bool _cancelled = false;
     bool _recoveredSubmission = false;
+    bool _needSuccessAck = false;
 };
 
 } // namespace OCC

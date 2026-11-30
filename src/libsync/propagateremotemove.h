@@ -66,5 +66,6 @@ private Q_SLOTS:
 private:
     void startLegacyMove(const QString &source, const QString &destination);
     void onMoveJobFinished(AbstractNetworkJob *job);
+    void failAndRestoreLocalMove(SyncFileItem::Status status, const QString &message);
 };
 }
