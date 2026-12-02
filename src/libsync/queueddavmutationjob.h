@@ -7,6 +7,8 @@
 
 #include "abstractnetworkjob.h"
 
+#include <chrono>
+
 namespace OCC {
 
 class OWNCLOUDSYNC_EXPORT QueuedDavMutationJob : public AbstractNetworkJob
@@ -18,7 +20,8 @@ public:
     Q_ENUM(Outcome)
 
     QueuedDavMutationJob(const AccountPtr &account, const QByteArray &verb, const QString &path,
-        const QNetworkRequest &mutation, const QByteArray &fileId, QObject *parent);
+        const QNetworkRequest &mutation, const QByteArray &fileId, QObject *parent,
+        std::chrono::milliseconds confirmationTimeout = std::chrono::minutes(2));
 
     static bool enabled();
     static void enableInDesktopApplication();
@@ -50,6 +53,7 @@ private:
     QNetworkRequest _mutation;
     const QByteArray _fileId;
     const QString _settingsKey;
+    const std::chrono::milliseconds _confirmationTimeout;
     QUrl _statusUrl;
     QByteArray _submissionId;
     QString _operationError;

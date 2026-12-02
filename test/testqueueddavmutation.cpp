@@ -118,11 +118,14 @@ private Q_SLOTS:
                 reply->setRawHeader("Location", location);
                 return reply;
             }
-            return new FakeJsonReply(op, req, nullptr, 200, response(++pollCount == 1 ? u"running"_s : u"succeeded"_s));
+            ++pollCount;
+            // Two running polls span the confirmation timeout before the final success.
+            const auto state = pollCount == 1 ? u"queued"_s : pollCount <= 3 ? u"running"_s : u"succeeded"_s;
+            return new FakeJsonReply(op, req, nullptr, 200, response(state));
         });
         auto mutation = QNetworkRequest();
         mutation.setRawHeader("Destination", "/remote.php/dav/files/test/A/a2");
-        auto *job = new QueuedDavMutationJob(folder.account(), "MOVE", u"/A/a1"_s, mutation, "00004721ocinstance", this);
+        auto *job = new QueuedDavMutationJob(folder.account(), "MOVE", u"/A/a1"_s, mutation, "00004721ocinstance", this, std::chrono::milliseconds(1500));
         auto completed = QSignalSpy(job, &QueuedDavMutationJob::completed);
         auto receiptSavedBeforeAcknowledgement = false;
         auto receiptHeldAfterFailedCommit = false;
@@ -143,7 +146,7 @@ private Q_SLOTS:
         QVERIFY(receiptSavedBeforeAcknowledgement);
         QVERIFY(receiptHeldAfterFailedCommit);
         QVERIFY(receiptClearedAfterAcknowledgement);
-        QCOMPARE(requests.size(), 4);
+        QCOMPARE(requests.size(), 6);
         QCOMPARE(requests.at(1).rawHeader("Prefer"), QByteArray("respond-async"));
         QCOMPARE(requests.at(1).rawHeader(queueHeader), QByteArray("1"));
         QCOMPARE(requests.at(1).rawHeader("X-NC-Operation-File-Id"), QByteArray("4721"));

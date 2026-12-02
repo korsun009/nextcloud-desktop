@@ -31,7 +31,6 @@ constexpr auto requestIdHeader = "X-NC-Operation-Request-Id";
 constexpr auto fileIdHeader = "X-NC-Operation-File-Id";
 constexpr auto requestTimeout = 10000;
 constexpr auto pollInterval = 1000;
-constexpr auto pollDeadline = 120000;
 constexpr auto maxModeResponseLength = 1024;
 constexpr auto acceptedStatus = 202;
 constexpr auto finalDavCreationStatus = 201;
@@ -85,12 +84,13 @@ int effectivePort(const QUrl &url)
 } // namespace
 
 QueuedDavMutationJob::QueuedDavMutationJob(const AccountPtr &account, const QByteArray &verb, const QString &path,
-    const QNetworkRequest &mutation, const QByteArray &fileId, QObject *parent)
+    const QNetworkRequest &mutation, const QByteArray &fileId, QObject *parent, std::chrono::milliseconds confirmationTimeout)
     : AbstractNetworkJob(account, path, parent)
     , _verb(verb)
     , _mutation(mutation)
     , _fileId(numericFileId(fileId))
     , _settingsKey(mutationKey(account, verb, path, mutation, fileId))
+    , _confirmationTimeout(confirmationTimeout)
 {
     setFollowRedirects(false);
     _pollTimer.setSingleShot(true);
@@ -229,7 +229,7 @@ void QueuedDavMutationJob::verifyRecoveredSource()
 
 bool QueuedDavMutationJob::retryPoll()
 {
-    if (_waitTime.elapsed() >= pollDeadline) {
+    if (_waitTime.durationElapsed() >= _confirmationTimeout) {
         return complete(Outcome::Unconfirmed);
     }
     _pollTimer.start(pollInterval);
@@ -356,9 +356,17 @@ bool QueuedDavMutationJob::finished()
     }
     if (state == u"failed" || state == u"conflict" || state == u"skipped") {
         const auto detail = entry.value(u"error"_s).toString();
-        //: %1 is the error code returned with the server's final operation result.
-        _operationError = detail.isEmpty() ? tr("The server could not complete the operation.") : tr("The server could not complete the operation (%1).").arg(detail);
+        if (detail.isEmpty()) {
+            _operationError = tr("The server could not complete the operation.");
+        } else {
+            //: %1 is the error code returned with the server's final operation result.
+            _operationError = tr("The server could not complete the operation (%1).").arg(detail);
+        }
         return complete(Outcome::Failed);
+    }
+    if (state == u"queued" || state == u"running") {
+        // The worker is still authoritative, even when a large operation runs for hours.
+        _waitTime.restart();
     }
     if (state == u"uncertain") {
         return complete(Outcome::Unconfirmed);

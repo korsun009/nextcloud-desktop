@@ -8557,4 +8557,38 @@ This is a new, experimental mode. If you decide to use it, please report any iss
         <translation>Будьте в безопасности</translation>
     </message>
 </context>
+<context>
+    <name>OCC::QueuedDavMutationJob</name>
+    <message>
+        <location filename="../src/libsync/queueddavmutationjob.cpp" line="194"/>
+        <source>Could not save the pending server operation.</source>
+        <translation>Не удалось сохранить сведения об ожидающей операции на сервере.</translation>
+    </message>
+    <message>
+        <location filename="../src/libsync/queueddavmutationjob.cpp" line="248"/>
+        <source>Could not confirm the result of the pending server operation.</source>
+        <translation>Не удалось подтвердить результат операции на сервере.</translation>
+    </message>
+    <message>
+        <location filename="../src/libsync/queueddavmutationjob.cpp" line="297"/>
+        <source>Could not determine how the server runs file operations.</source>
+        <translation>Не удалось определить режим выполнения файловых операций на сервере.</translation>
+    </message>
+    <message>
+        <location filename="../src/libsync/queueddavmutationjob.cpp" line="324"/>
+        <source>The source has reappeared since the previous server operation completed.</source>
+        <translation>После завершения предыдущей операции исходный объект появился снова.</translation>
+    </message>
+    <message>
+        <location filename="../src/libsync/queueddavmutationjob.cpp" line="360"/>
+        <source>The server could not complete the operation.</source>
+        <translation>Серверу не удалось выполнить операцию.</translation>
+    </message>
+    <message>
+        <location filename="../src/libsync/queueddavmutationjob.cpp" line="363"/>
+        <source>The server could not complete the operation (%1).</source>
+        <extracomment>%1 is the error code returned with the server&apos;s final operation result.</extracomment>
+        <translation>Серверу не удалось выполнить операцию (%1).</translation>
+    </message>
+</context>
 </TS>

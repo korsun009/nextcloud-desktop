@@ -43,9 +43,11 @@ void logHttp(const QByteArray &verb, const QString &url, const QByteArray &id, c
     stream << " " << url << " Header: { ";
     for (const auto &it : header) {
         stream << it.first << ": ";
-        if (it.first == "Authorization") {
+        if (it.first.compare("Authorization", Qt::CaseInsensitive) == 0 || it.first.compare("Proxy-Authorization", Qt::CaseInsensitive) == 0) {
             stream << (it.second.startsWith("Bearer ") ? "Bearer" : "Basic");
             stream << " [redacted]";
+        } else if (it.first.compare("Cookie", Qt::CaseInsensitive) == 0 || it.first.compare("Set-Cookie", Qt::CaseInsensitive) == 0) {
+            stream << "[redacted]";
         } else {
             stream << it.second;
         }
@@ -90,7 +92,7 @@ void HttpLogger::logRequest(QNetworkReply *reply, QNetworkAccessManager::Operati
         header << qMakePair(key, request.rawHeader(key));
     }
     logHttp(requestVerb(operation, request),
-        request.url().toString(),
+        request.url().toString(QUrl::RemovePassword),
         request.rawHeader(XRequestId()),
         request.header(QNetworkRequest::ContentTypeHeader).toString(),
         header,
@@ -98,7 +100,7 @@ void HttpLogger::logRequest(QNetworkReply *reply, QNetworkAccessManager::Operati
 
     QObject::connect(reply, &QNetworkReply::finished, reply, [reply] {
         logHttp(requestVerb(*reply),
-            reply->url().toString(),
+            reply->url().toString(QUrl::RemovePassword),
             reply->request().rawHeader(XRequestId()),
             reply->header(QNetworkRequest::ContentTypeHeader).toString(),
             reply->rawHeaderPairs(),
