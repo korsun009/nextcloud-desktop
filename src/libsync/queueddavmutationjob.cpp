@@ -359,7 +359,12 @@ bool QueuedDavMutationJob::finished()
             // The server changed mode after discovery and declined this request before writing anything.
             return complete(Outcome::UseLegacy);
         }
-        if (!_recoveredSubmission && (httpStatus == finalDavCreationStatus || httpStatus == finalDavNoContentStatus || httpStatus == finalDavMultiStatus
+        if (!_recoveredSubmission && httpStatus == finalDavMultiStatus) {
+            // A synchronous DAV handler may have changed only some descendants. Let
+            // sync rediscover the affected paths before deciding what still needs work.
+            return complete(Outcome::Rediscover);
+        }
+        if (!_recoveredSubmission && (httpStatus == finalDavCreationStatus || httpStatus == finalDavNoContentStatus
             || (httpStatus >= clientErrorStatus && httpStatus < serverErrorStatus && httpStatus != requestTimeoutStatus && httpStatus != tooManyRequestsStatus))) {
             return complete(Outcome::SynchronousResult);
         }

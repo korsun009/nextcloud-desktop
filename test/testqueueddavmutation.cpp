@@ -163,6 +163,58 @@ private Q_SLOTS:
         QCOMPARE(QUrlQuery(requests.at(2).url()).queryItemValue(u"format"_s), u"json"_s);
     }
 
+    void multiStatusRequiresCommittedRediscovery_data()
+    {
+        QTest::addColumn<QByteArray>("verb");
+        QTest::newRow("partially-moved-directory") << QByteArray("MOVE");
+        QTest::newRow("partially-deleted-directory") << QByteArray("DELETE");
+    }
+
+    void multiStatusRequiresCommittedRediscovery()
+    {
+        QFETCH(QByteArray, verb);
+        FakeFolder folder(FileInfo::A12_B12_C12_S12());
+        auto requests = QList<QByteArray>();
+        QByteArray uuid;
+        folder.setServerOverride([&](auto op, const auto &req, QIODevice *) -> QNetworkReply * {
+            const auto method = op == QNetworkAccessManager::DeleteOperation ? QByteArray("DELETE") : req.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray();
+            requests.append(method);
+            if (method == "OPTIONS") {
+                return discoveryReply(op, req, "server");
+            }
+            if (method == verb) {
+                uuid = req.rawHeader(requestIdHeader);
+                return new FakeJsonReply(op, req, nullptr, 207);
+            }
+            return new FakeJsonReply(op, req, nullptr, 500);
+        });
+        auto mutation = QNetworkRequest();
+        if (verb == "MOVE") {
+            mutation.setRawHeader("Destination", "/remote.php/dav/files/test/B/A");
+        }
+        QObject lifetime;
+        auto *job = new QueuedDavMutationJob(folder.account(), verb, u"/A"_s, mutation, "00004721ocinstance", &lifetime);
+        auto completed = QSignalSpy(job, &QueuedDavMutationJob::completed);
+        connect(job, &QueuedDavMutationJob::completed, this, [&](auto outcome) {
+            if (outcome != QueuedDavMutationJob::Outcome::Rediscover) {
+                return;
+            }
+            QSettings pending(_config->filePath(u"pending-dav-operations.ini"_s), QSettings::IniFormat);
+            QCOMPARE(pending.allKeys().size(), 1);
+            const auto key = pending.allKeys().first();
+            QVERIFY(!QUuid::fromString(QString::fromLatin1(uuid)).isNull());
+            QVERIFY(!job->confirmJournalCommit(false));
+            QCOMPARE(pending.value(key).toByteArray(), uuid);
+            QVERIFY(job->confirmJournalCommit(true));
+            pending.sync();
+            QCOMPARE(pending.value(key).toByteArray(), QByteArray("rediscovered:") + uuid);
+        });
+        job->start();
+        QTRY_COMPARE_EQ(completed.size(), 1);
+        QCOMPARE(completed.first().first().value<QueuedDavMutationJob::Outcome>(), QueuedDavMutationJob::Outcome::Rediscover);
+        QCOMPARE(requests, (QList<QByteArray>{ "OPTIONS", verb }));
+    }
+
     void conflictUsesLegacyOnlyOnExplicitModeChange_data()
     {
         QTest::addColumn<QString>("code");
