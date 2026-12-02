@@ -2529,10 +2529,15 @@ void SyncJournalDb::avoidRenamesOnNextSync(const QByteArray &path)
 
 void SyncJournalDb::schedulePathForRemoteDiscovery(const QByteArray &fileName)
 {
+    trySchedulePathForRemoteDiscovery(fileName);
+}
+
+bool SyncJournalDb::trySchedulePathForRemoteDiscovery(const QByteArray &fileName)
+{
     QMutexLocker locker(&_mutex);
 
     if (!checkConnect()) {
-        return;
+        return false;
     }
 
     // Remove trailing slash
@@ -2549,12 +2554,14 @@ void SyncJournalDb::schedulePathForRemoteDiscovery(const QByteArray &fileName)
 
     if (!query.exec()) {
         sqlFail(QStringLiteral("schedulePathForRemoteDiscovery path: %1").arg(QString::fromUtf8(fileName)), query);
+        return false;
     }
 
     // Prevent future overwrite of the etags of this folder and all
     // parent folders for this sync
     argument.append('/');
     _etagStorageFilter.append(argument);
+    return true;
 }
 
 void SyncJournalDb::clearEtagStorageFilter()

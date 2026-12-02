@@ -197,6 +197,7 @@ public:
      */
     void schedulePathForRemoteDiscovery(const QString &fileName) { schedulePathForRemoteDiscovery(fileName.toUtf8()); }
     void schedulePathForRemoteDiscovery(const QByteArray &fileName);
+    bool trySchedulePathForRemoteDiscovery(const QByteArray &fileName);
 
     /**
      * Wipe _etagStorageFilter. Also done implicitly on close().

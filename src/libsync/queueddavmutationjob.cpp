@@ -26,6 +26,8 @@ namespace {
 
 constexpr auto queueHeader = "X-NC-Operation-Queue";
 constexpr auto queueVersion = "1";
+constexpr auto replayHeader = "X-NC-Operation-Replay";
+constexpr auto replayMethod = "NC-FILE-OP-REPLAY";
 constexpr auto modeHeader = "X-NC-Operation-Mode";
 constexpr auto requestIdHeader = "X-NC-Operation-Request-Id";
 constexpr auto fileIdHeader = "X-NC-Operation-File-Id";
@@ -39,11 +41,13 @@ constexpr auto finalDavMultiStatus = 207;
 constexpr auto jsonSuccessStatus = 200;
 constexpr auto clientErrorStatus = 400;
 constexpr auto notFoundStatus = 404;
+constexpr auto methodNotAllowedStatus = 405;
 constexpr auto requestTimeoutStatus = 408;
 constexpr auto conflictStatus = 409;
 constexpr auto tooManyRequestsStatus = 429;
 constexpr auto serverErrorStatus = 500;
 constexpr auto notImplementedStatus = 501;
+constexpr auto rediscoveredPrefix = "rediscovered:";
 constexpr auto batchEndpoint = "/ocs/v2.php/apps/files/api/v1/operation-batches";
 bool desktopEnabled = false;
 
@@ -115,6 +119,10 @@ void QueuedDavMutationJob::start()
 
     const auto settings = QSettings(settingsPath(), QSettings::IniFormat);
     _submissionId = settings.value(_settingsKey).toByteArray();
+    if (_submissionId.startsWith(rediscoveredPrefix)) {
+        _rediscovered = true;
+        _submissionId.remove(0, QByteArray(rediscoveredPrefix).size());
+    }
     if (!_submissionId.isEmpty()) {
         const auto storedId = QUuid::fromString(QString::fromLatin1(_submissionId));
         if (storedId.isNull() || storedId.toByteArray(QUuid::WithoutBraces) != _submissionId) {
@@ -143,10 +151,16 @@ void QueuedDavMutationJob::start()
         return;
     }
 
+    discover();
+    AbstractNetworkJob::start();
+}
+
+void QueuedDavMutationJob::discover()
+{
+    _phase = Phase::Discovery;
     auto request = QNetworkRequest();
     request.setRawHeader(queueHeader, queueVersion);
     sendRequest("OPTIONS", makeDavUrl(path()), request);
-    AbstractNetworkJob::start();
 }
 
 void QueuedDavMutationJob::cancel()
@@ -167,6 +181,19 @@ QString QueuedDavMutationJob::operationError() const
 
 bool QueuedDavMutationJob::confirmJournalCommit(bool committed)
 {
+    if (_needRediscoveryAck) {
+        if (!committed) {
+            return false;
+        }
+        auto settings = QSettings(settingsPath(), QSettings::IniFormat);
+        if (settings.value(_settingsKey).toByteArray() != _submissionId) {
+            return false;
+        }
+        settings.setValue(_settingsKey, QByteArray(rediscoveredPrefix).append(_submissionId));
+        settings.sync();
+        _needRediscoveryAck = false;
+        return settings.status() == QSettings::NoError;
+    }
     if (_needSuccessAck) {
         if (!committed) {
             return false;
@@ -186,7 +213,10 @@ bool QueuedDavMutationJob::automaticRetriesEnabled() const
 void QueuedDavMutationJob::submit()
 {
     _phase = Phase::Submit;
-    _submissionId = QUuid::createUuid().toByteArray(QUuid::WithoutBraces);
+    if (_submissionId.isEmpty()) {
+        _submissionId = QUuid::createUuid().toByteArray(QUuid::WithoutBraces);
+    }
+    _rediscovered = false;
     auto settings = QSettings(settingsPath(), QSettings::IniFormat);
     settings.setValue(_settingsKey, _submissionId);
     settings.sync();
@@ -200,9 +230,16 @@ void QueuedDavMutationJob::submit()
     _waitTime.start();
     _mutation.setRawHeader(queueHeader, queueVersion);
     _mutation.setRawHeader("Prefer", "respond-async");
+    if (_verb == "MOVE" && !_mutation.hasRawHeader("Overwrite")) {
+        // A conflicting destination may have appeared since sync discovery.
+        _mutation.setRawHeader("Overwrite", "F");
+    }
     _mutation.setRawHeader(requestIdHeader, _submissionId);
     _mutation.setRawHeader(fileIdHeader, _fileId);
-    sendRequest(_verb, makeDavUrl(path()), _mutation);
+    if (_recoveredSubmission) {
+        _mutation.setRawHeader(replayHeader, _verb);
+    }
+    sendRequest(_recoveredSubmission ? QByteArray(replayMethod) : _verb, makeDavUrl(path()), _mutation);
 }
 
 void QueuedDavMutationJob::poll()
@@ -238,13 +275,15 @@ bool QueuedDavMutationJob::retryPoll()
 
 bool QueuedDavMutationJob::complete(Outcome outcome)
 {
-    if (outcome == Outcome::Succeeded) {
+    if (outcome == Outcome::Rediscover) {
+        _needRediscoveryAck = true;
+    } else if (outcome == Outcome::Succeeded) {
         // The propagator confirms its journal update before removing this receipt.
         _needSuccessAck = true;
     } else if (!_submissionId.isEmpty() && outcome != Outcome::Unconfirmed) {
         clearSubmissionId();
     }
-    if (outcome == Outcome::Unconfirmed) {
+    if (outcome == Outcome::Unconfirmed || outcome == Outcome::Rediscover) {
         _operationError = tr("Could not confirm the result of the pending server operation.");
     }
     Q_EMIT completed(outcome);
@@ -254,7 +293,8 @@ bool QueuedDavMutationJob::complete(Outcome outcome)
 void QueuedDavMutationJob::clearSubmissionId()
 {
     auto settings = QSettings(settingsPath(), QSettings::IniFormat);
-    if (settings.value(_settingsKey).toByteArray() == _submissionId) {
+    const auto stored = settings.value(_settingsKey).toByteArray();
+    if (stored == _submissionId || stored == QByteArray(rediscoveredPrefix).append(_submissionId)) {
         settings.remove(_settingsKey);
         settings.sync();
     }
@@ -284,7 +324,8 @@ bool QueuedDavMutationJob::finished()
     const auto httpStatus = reply()->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
 
     if (_phase == Phase::Discovery) {
-        if (reply()->error() == QNetworkReply::NoError && reply()->rawHeader(queueHeader) == queueVersion && reply()->rawHeader(modeHeader) == "server") {
+        if (reply()->error() == QNetworkReply::NoError && reply()->rawHeader(queueHeader) == queueVersion && reply()->rawHeader(modeHeader) == "server"
+            && (!_recoveredSubmission || reply()->rawHeader(replayHeader) == replayMethod)) {
             QTimer::singleShot(0, this, [this] {
                 if (!_cancelled) {
                     submit();
@@ -292,8 +333,10 @@ bool QueuedDavMutationJob::finished()
             });
             return false;
         }
-        if (httpStatus == 0 || httpStatus == requestTimeoutStatus || httpStatus == tooManyRequestsStatus
-            || (httpStatus >= serverErrorStatus && httpStatus != notImplementedStatus)) {
+        if (_recoveredSubmission) {
+            return complete(Outcome::Unconfirmed);
+        }
+        if ((httpStatus < jsonSuccessStatus || httpStatus >= 300) && httpStatus != methodNotAllowedStatus && httpStatus != notImplementedStatus) {
             _operationError = tr("Could not determine how the server runs file operations.");
             return complete(Outcome::Failed);
         }
@@ -301,13 +344,17 @@ bool QueuedDavMutationJob::finished()
     }
 
     if (_phase == Phase::Submit) {
+        if (_recoveredSubmission && httpStatus >= clientErrorStatus && httpStatus < serverErrorStatus) {
+            // A proxy or a downgraded server may reject the replay method. Never issue legacy DAV here.
+            return complete(Outcome::Unconfirmed);
+        }
         if (httpStatus == conflictStatus
             && QJsonDocument::fromJson(reply()->peek(maxModeResponseLength)).object().value(u"code"_s).toString() == u"operation_mode_changed") {
             // The server changed mode after discovery and declined this request before writing anything.
             return complete(Outcome::UseLegacy);
         }
-        if (httpStatus == finalDavCreationStatus || httpStatus == finalDavNoContentStatus || httpStatus == finalDavMultiStatus
-            || (httpStatus >= clientErrorStatus && httpStatus < serverErrorStatus && httpStatus != requestTimeoutStatus && httpStatus != tooManyRequestsStatus)) {
+        if (!_recoveredSubmission && (httpStatus == finalDavCreationStatus || httpStatus == finalDavNoContentStatus || httpStatus == finalDavMultiStatus
+            || (httpStatus >= clientErrorStatus && httpStatus < serverErrorStatus && httpStatus != requestTimeoutStatus && httpStatus != tooManyRequestsStatus))) {
             return complete(Outcome::SynchronousResult);
         }
         if (httpStatus == acceptedStatus) {
@@ -327,6 +374,28 @@ bool QueuedDavMutationJob::finished()
         return retryPoll();
     }
 
+    if (httpStatus == notFoundStatus) {
+        const auto data = QJsonDocument::fromJson(reply()->peek(maxModeResponseLength)).object().value(u"ocs"_s).toObject().value(u"data"_s).toObject();
+        if (data.value(u"code"_s).toString() == u"operation_batch_not_found") {
+            if (!_statusUrl.isEmpty()) {
+                // A stale Location does not prove that the request index is empty.
+                _statusUrl.clear();
+                return retryPoll();
+            }
+            if (_rediscovered) {
+                // Fresh sync discovery selected the same object and action. Reuse its UUID.
+                QTimer::singleShot(0, this, [this] {
+                    if (!_cancelled) {
+                        discover();
+                    }
+                });
+                return false;
+            }
+            if (_recoveredSubmission || _waitTime.durationElapsed() >= _confirmationTimeout) {
+                return complete(Outcome::Rediscover);
+            }
+        }
+    }
     if (httpStatus != jsonSuccessStatus || reply()->error() != QNetworkReply::NoError) {
         return retryPoll();
     }

@@ -16,7 +16,7 @@ class OWNCLOUDSYNC_EXPORT QueuedDavMutationJob : public AbstractNetworkJob
     Q_OBJECT
 
 public:
-    enum class Outcome { UseLegacy, SynchronousResult, Succeeded, Failed, Unconfirmed };
+    enum class Outcome { UseLegacy, SynchronousResult, Succeeded, Failed, Unconfirmed, Rediscover };
     Q_ENUM(Outcome)
 
     QueuedDavMutationJob(const AccountPtr &account, const QByteArray &verb, const QString &path,
@@ -41,6 +41,7 @@ protected:
 private:
     enum class Phase { Discovery, Submit, Poll, VerifyRecoveredSource };
 
+    void discover();
     void submit();
     void poll();
     void verifyRecoveredSource();
@@ -63,6 +64,8 @@ private:
     bool _cancelled = false;
     bool _recoveredSubmission = false;
     bool _needSuccessAck = false;
+    bool _needRediscoveryAck = false;
+    bool _rediscovered = false;
 };
 
 } // namespace OCC

@@ -43,6 +43,7 @@ FakeJsonReply *discoveryReply(QNetworkAccessManager::Operation op, const QNetwor
     auto *reply = new FakeJsonReply(op, req, nullptr, 200);
     reply->setRawHeader(queueHeader, "1");
     reply->setRawHeader(modeHeader, mode);
+    reply->setRawHeader("X-NC-Operation-Replay", "NC-FILE-OP-REPLAY");
     return reply;
 }
 }
@@ -65,6 +66,10 @@ private Q_SLOTS:
         QTest::addColumn<QByteArray>("mode");
         QTest::addColumn<QueuedDavMutationJob::Outcome>("expected");
         QTest::newRow("client-mode") << 200 << QByteArray("client") << QueuedDavMutationJob::Outcome::UseLegacy;
+        QTest::newRow("unsupported-options") << 405 << QByteArray() << QueuedDavMutationJob::Outcome::UseLegacy;
+        QTest::newRow("unauthorized") << 401 << QByteArray() << QueuedDavMutationJob::Outcome::Failed;
+        QTest::newRow("forbidden") << 403 << QByteArray() << QueuedDavMutationJob::Outcome::Failed;
+        QTest::newRow("throttled") << 429 << QByteArray() << QueuedDavMutationJob::Outcome::Failed;
         QTest::newRow("legacy-server") << 200 << QByteArray() << QueuedDavMutationJob::Outcome::UseLegacy;
         QTest::newRow("service-unavailable") << 503 << QByteArray() << QueuedDavMutationJob::Outcome::Failed;
     }
@@ -188,6 +193,99 @@ private Q_SLOTS:
         QCOMPARE(completed.first().first().value<QueuedDavMutationJob::Outcome>(), expected);
         QCOMPARE(requests.size(), 2);
         QCOMPARE(requests.last().rawHeader("Prefer"), QByteArray("respond-async"));
+    }
+
+    void missingReceiptForcesDiscoveryBeforeReusingId_data()
+    {
+        QTest::addColumn<bool>("expired");
+        QTest::addColumn<QByteArray>("recoveryMode");
+        QTest::newRow("persisted-before-delivery") << false << QByteArray("server");
+        QTest::newRow("switched-to-client") << false << QByteArray("client");
+        QTest::newRow("older-extension") << false << QByteArray("legacy");
+        QTest::newRow("downgrade-after-options") << false << QByteArray("downgraded");
+        QTest::newRow("expired-after-success") << true << QByteArray("server");
+    }
+
+    void missingReceiptForcesDiscoveryBeforeReusingId()
+    {
+        QFETCH(bool, expired);
+        QFETCH(QByteArray, recoveryMode);
+        FakeFolder folder(FileInfo::A12_B12_C12_S12());
+        auto requests = QList<QByteArray>();
+        QByteArray uuid;
+        auto found = false;
+        auto replay = false;
+        folder.setServerOverride([&](auto op, const auto &req, QIODevice *) -> QNetworkReply * {
+            const auto verb = req.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray();
+            if (verb == "OPTIONS") {
+                auto *reply = discoveryReply(op, req, replay && recoveryMode == "client" ? "client" : "server");
+                if (replay && recoveryMode == "legacy") {
+                    reply->setRawHeader("X-NC-Operation-Replay", QByteArray());
+                }
+                return reply;
+            }
+            if (verb == "NC-FILE-OP-REPLAY") {
+                if (req.rawHeader("X-NC-Operation-Replay") != "MOVE" || req.rawHeader("Overwrite") != "F") {
+                    return new FakeJsonReply(op, req, nullptr, 400);
+                }
+                requests.append(req.rawHeader(requestIdHeader));
+                found = recoveryMode != "downgraded";
+                return new FakeJsonReply(op, req, nullptr, found ? 202 : 405);
+            }
+            if (verb == "MOVE") {
+                const auto id = req.rawHeader(requestIdHeader);
+                requests.append(id);
+                if (uuid.isEmpty()) {
+                    uuid = id;
+                }
+                if (replay) {
+                    found = true;
+                }
+                return new FakeJsonReply(op, req, nullptr, replay || expired ? 202 : 0);
+            }
+            if (op == QNetworkAccessManager::HeadOperation) {
+                return new FakeJsonReply(op, req, nullptr, 404);
+            }
+            const auto missing = QJsonDocument(QJsonObject{{u"ocs"_s, QJsonObject{
+                {u"data"_s, QJsonObject{{u"code"_s, u"operation_batch_not_found"_s}}}}}});
+            return new FakeJsonReply(op, req, nullptr, found ? 200 : 404, found ? response(u"succeeded"_s) : missing);
+        });
+        auto makeJob = [&] {
+            auto mutation = QNetworkRequest();
+            mutation.setRawHeader("Destination", "/remote.php/dav/files/test/A/renamed");
+            return new QueuedDavMutationJob(folder.account(), "MOVE", u"/A/a1"_s, mutation, "00004721ocinstance", this);
+        };
+
+        // Stop before receiving a result. The first request either never arrived or its receipt expired.
+        auto *first = makeJob();
+        first->start();
+        QTRY_COMPARE_EQ(requests.size(), 1);
+        first->cancel();
+        auto *second = makeJob();
+        auto completed = QSignalSpy(second, &QueuedDavMutationJob::completed);
+        auto journalAcknowledged = false;
+        connect(second, &QueuedDavMutationJob::completed, this, [&](auto) {
+            QVERIFY(!second->confirmJournalCommit(false));
+            journalAcknowledged = second->confirmJournalCommit(true);
+        });
+        second->start();
+        QTRY_COMPARE_EQ(completed.size(), 1);
+        QCOMPARE(completed.first().first().value<QueuedDavMutationJob::Outcome>(), QueuedDavMutationJob::Outcome::Rediscover);
+        QCOMPARE(requests.size(), 1);
+        QVERIFY(journalAcknowledged);
+        // Discovery will only request this job again if the same source identity still needs the same move.
+        if (expired) {
+            return;
+        }
+        replay = true;
+        auto *third = makeJob();
+        auto retried = QSignalSpy(third, &QueuedDavMutationJob::completed);
+        third->start();
+        QTRY_COMPARE_EQ(retried.size(), 1);
+        const bool canReplay = recoveryMode == "server";
+        QCOMPARE(retried.first().first().value<QueuedDavMutationJob::Outcome>(), canReplay ? QueuedDavMutationJob::Outcome::Succeeded : QueuedDavMutationJob::Outcome::Unconfirmed);
+        QCOMPARE(requests.size(), canReplay || recoveryMode == "downgraded" ? 2 : 1);
+        QCOMPARE(requests.last(), uuid);
     }
 
     void lostReceiptRecoversByRequestIdWithoutAnotherMutation_data()

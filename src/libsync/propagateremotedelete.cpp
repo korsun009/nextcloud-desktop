@@ -87,6 +87,13 @@ void PropagateRemoteDelete::createDeleteJob(const QString &filename)
             propagator()->_activeJobList.removeOne(this);
             _item->_responseTimeStamp = _queuedJob->responseTimestamp();
             _item->_requestId = _queuedJob->requestId();
+            if (outcome == Outcome::Rediscover) {
+                const auto scheduled = propagator()->_journal->trySchedulePathForRemoteDiscovery(_item->_file.toUtf8());
+                _queuedJob->confirmJournalCommit(scheduled && propagator()->_journal->tryCommit(QStringLiteral("rediscover missing DAV receipt")));
+                propagator()->_anotherSyncNeeded = true;
+                done(SyncFileItem::SoftError, _queuedJob->operationError(), ErrorCategory::GenericError);
+                return;
+            }
             if (outcome == Outcome::Succeeded) {
                 _item->_httpErrorCode = HttpErrorCodeSuccessNoContent;
                 finalize();
