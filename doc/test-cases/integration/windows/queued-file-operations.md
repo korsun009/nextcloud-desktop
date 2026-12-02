@@ -29,3 +29,9 @@ Use a dedicated account, an empty sync folder and a server with the operation wo
 | Mount the same account over HTTPS using Windows WebClient | The mapped drive uses synchronous DAV. Creating a folder, saving, renaming, copying and removing test files work independently of the desktop sync client. |
 
 `ctest -R "^(QueuedDavMutation|SyncMove|SyncDelete)Test$" --output-on-failure` covers protocol negotiation, request-ID recovery, journal commit failures and ordinary sync behavior. `QueuedDavMutationTest` includes delayed completion, an explicit mode change and a lost acceptance response. The live checks above also exercise the Windows filesystem and the selected storage backend.
+
+## Windows Cloud Files regressions
+
+* Start a sync with an online-only destination folder and at least one remote-only sibling in its journal. Move a populated source directory into the destination using the local filesystem. Verify the destination includes the original bytes and the sibling. Deny the target PROPFIND on another run, then restore access. The failed run must preserve the source, and the next sync must finish the move.
+* Open an online-only file simultaneously from independent Windows file handles. Each reader must receive the original bytes. An OS cancellation for a subrange or an older callback without a request key must allow outstanding reads to finish.
+* After the server accepts a queued rename, stop the test process and restart it against the same journal. Check the original and new paths and the saved request ID. When a different file appears at the original path, a replay must preserve that file.

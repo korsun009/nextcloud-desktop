@@ -351,7 +351,15 @@ void DiscoverySingleLocalDirectoryJob::run() {
         localPath.chop(1);
     }
 
+#ifdef Q_OS_WIN
+    auto dh = csync_vio_local_opendir(localPath, _onDiskOnly);
+    if (!dh && _onDiskOnly && errno == ENOENT && QFileInfo(localPath).isDir()) {
+        Q_EMIT finished(QVector<LocalInfo>{});
+        return;
+    }
+#else
     auto dh = csync_vio_local_opendir(localPath);
+#endif
     if (!dh) {
         qCInfo(lcDiscovery) << "Error while opening directory" << (localPath) << errno;
         QString errorString = tr("Error while opening directory %1").arg(localPath);

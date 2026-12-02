@@ -84,6 +84,7 @@ public:
                                               QObject *parent = nullptr);
 
     void run() override;
+    void setOnDiskOnly() { _onDiskOnly = true; }
 Q_SIGNALS:
     void finished(QVector<OCC::LocalInfo> result);
     void finishedFatalError(QString errorString);
@@ -97,6 +98,7 @@ private:
     AccountPtr _account;
     OCC::Vfs* _vfs;
     bool _fileSystemReliablePermissions = false;
+    bool _onDiskOnly = false;
 public:
 };
 

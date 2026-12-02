@@ -82,6 +82,13 @@ void ProcessDirectoryJob::start()
 
     _discoveryData->_noCaseConflictRecordsInDb = _discoveryData->_statedb->caseClashConflictRecordPaths().isEmpty();
 
+    if (_onlyLocalChildren) {
+        // Explorer can move an item into a folder before CFAPI has populated it.
+        // Query the server only if discovery finds a child already present on disk.
+        startAsyncLocalQuery();
+        return;
+    }
+
     if (_queryServer == NormalQuery) {
         _serverJob = startAsyncServerQuery();
     } else {
@@ -181,6 +188,11 @@ void ProcessDirectoryJob::process()
     //
     for (auto &f : entries) {
         auto &e = f.second;
+
+        if (_onlyLocalChildren && !e.localEntry.isValid()) {
+            // A missing child of an unpopulated directory is not a local deletion.
+            continue;
+        }
 
         PathTuple path;
         path = _currentFolder.addName(e.nameOverride.isEmpty() ? f.first : e.nameOverride);
@@ -2104,9 +2116,12 @@ void ProcessDirectoryJob::processFileFinalize(
         recurse = false;
     }
 
-    if (item->_type == ItemTypeVirtualDirectory) {
-        qCDebug(lcDisco()) << "do not recurse inside a virtual folder" << item->_file;
-        recurse = false;
+    const bool partialDirectory = item->_type == ItemTypeVirtualDirectory;
+    if (partialDirectory) {
+        recurse = recurse && recurseQueryLocal == NormalQuery
+            && (item->_instruction == CSYNC_INSTRUCTION_NONE || item->_instruction == CSYNC_INSTRUCTION_UPDATE_METADATA)
+            && _discoveryData->_syncOptions._vfs->mode() == Vfs::WindowsCfApi
+            && _discoveryData->_shouldDiscoverLocaly(path._local);
     }
 
     if (!(item->isDirectory() ||
@@ -2121,6 +2136,7 @@ void ProcessDirectoryJob::processFileFinalize(
     if (recurse) {
         auto job = new ProcessDirectoryJob(path, item, recurseQueryLocal, recurseQueryServer,
             _lastSyncTimestamp, this);
+        job->_onlyLocalChildren = partialDirectory;
         job->setInsideEncryptedTree(isInsideEncryptedTree() || item->isEncrypted());
         if (removed) {
             job->setParent(_discoveryData);
@@ -2513,7 +2529,7 @@ DiscoverySingleDirectoryJob *ProcessDirectoryJob::startAsyncServerQuery()
         } else {
             auto code = results.error().code;
             qCWarning(lcDisco) << "Server error in directory" << _currentFolder._server << code;
-            if (_dirItem && code >= 403) {
+            if (_dirItem && !_onlyLocalChildren && code >= 403) {
                 // In case of an HTTP error, we ignore that directory
                 // 403 Forbidden can be sent by the server if the file firewall is active.
                 // A file or directory should be ignored and sync must continue. See #3490
@@ -2555,6 +2571,9 @@ void ProcessDirectoryJob::startAsyncLocalQuery()
 {
     QString localPath = _discoveryData->_localDir + _currentFolder._local;
     auto localJob = new DiscoverySingleLocalDirectoryJob(_discoveryData->_account, localPath, _discoveryData->_syncOptions._vfs.data(), _discoveryData->_fileSystemReliablePermissions);
+    if (_onlyLocalChildren) {
+        localJob->setOnDiskOnly();
+    }
 
     _discoveryData->_currentlyActiveJobs++;
     _pendingAsyncJobs++;
@@ -2579,7 +2598,7 @@ void ProcessDirectoryJob::startAsyncLocalQuery()
         _discoveryData->_currentlyActiveJobs--;
         _pendingAsyncJobs--;
 
-        if (_dirItem) {
+        if (_dirItem && !_onlyLocalChildren) {
             _dirItem->_instruction = CSYNC_INSTRUCTION_IGNORE;
             _dirItem->_errorString = msg;
             Q_EMIT this->finished();
@@ -2596,6 +2615,15 @@ void ProcessDirectoryJob::startAsyncLocalQuery()
         _localNormalQueryEntries = results;
         _localQueryDone = true;
 
+        if (_onlyLocalChildren) {
+            if (_localNormalQueryEntries.empty()) {
+                QTimer::singleShot(0, _discoveryData, &DiscoveryPhase::scheduleMoreJobs);
+            } else {
+                _queryServer = NormalQuery;
+                _serverJob = startAsyncServerQuery();
+            }
+            return;
+        }
         if (_serverQueryDone) {
             this->process();
         }

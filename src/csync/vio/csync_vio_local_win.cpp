@@ -17,6 +17,11 @@
 
 #include "windows.h"
 
+// libcsync can target an older SDK level than the CFAPI plugin.
+#ifndef FIND_FIRST_EX_ON_DISK_ENTRIES_ONLY
+#define FIND_FIRST_EX_ON_DISK_ENTRIES_ONLY 0x00000004
+#endif
+
 #include "c_private.h"
 #include "c_lib.h"
 #include "csync.h"
@@ -42,13 +47,17 @@ struct csync_vio_handle_t {
 };
 
 csync_vio_handle_t *csync_vio_local_opendir(const QString &name) {
+    return csync_vio_local_opendir(name, false);
+}
 
+csync_vio_handle_t *csync_vio_local_opendir(const QString &name, bool onDiskOnly) {
     QScopedPointer<csync_vio_handle_t> handle(new csync_vio_handle_t{});
 
     // the file wildcard has to be attached
     QString dirname = OCC::FileSystem::longWinPath(name + QLatin1String("/*"));
 
-    handle->hFind = FindFirstFile(reinterpret_cast<const wchar_t *>(dirname.utf16()), &(handle->ffd));
+    handle->hFind = FindFirstFileExW(reinterpret_cast<const wchar_t *>(dirname.utf16()), FindExInfoStandard,
+        &handle->ffd, FindExSearchNameMatch, nullptr, onDiskOnly ? FIND_FIRST_EX_ON_DISK_ENTRIES_ONLY : 0);
 
     if (handle->hFind == INVALID_HANDLE_VALUE) {
         int retcode = GetLastError();

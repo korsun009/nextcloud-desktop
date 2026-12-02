@@ -442,6 +442,59 @@ private Q_SLOTS:
         QCOMPARE(completeSpy.findItem("new")->_instruction, CSYNC_INSTRUCTION_NEW);
     }
 
+    void testCancellationPreservesOutstandingRanges()
+    {
+        using CfApiWrapper::canCancelWholeHydration;
+        QVERIFY(!canCancelWholeHydration(0, 8192, 0, 8192));
+        QVERIFY(!canCancelWholeHydration(42, 8192, 0, 4096));
+        QVERIFY(!canCancelWholeHydration(42, 8192, 4096, 4096));
+        QVERIFY(canCancelWholeHydration(42, 8192, 0, 8192));
+    }
+
+    void testMoveIntoPartiallyPopulatedDirectory()
+    {
+        FakeFolder fakeFolder{FileInfo{}};
+        setupVfs(fakeFolder);
+        fakeFolder.localModifier().mkdir("source");
+        fakeFolder.localModifier().insert("source/payload", 18);
+        fakeFolder.remoteModifier().mkdir("target");
+        fakeFolder.remoteModifier().insert("target/online-only", 24);
+        QVERIFY(fakeFolder.syncOnce());
+        QVERIFY(fakeFolder.syncOnce());
+        QCOMPARE(dbRecord(fakeFolder, "target")._type, ItemTypeVirtualDirectory);
+
+        const auto *remoteSibling = fakeFolder.remoteModifier().find("target/online-only");
+        QVERIFY(remoteSibling);
+        SyncJournalFileRecord sibling;
+        sibling._path = "target/online-only";
+        sibling._fileId = remoteSibling->fileId;
+        sibling._etag = remoteSibling->etag;
+        sibling._type = ItemTypeVirtualFile;
+        sibling._fileSize = remoteSibling->size;
+        sibling._modtime = remoteSibling->lastModified.toSecsSinceEpoch();
+        QVERIFY(fakeFolder.syncJournal().setFileRecord(sibling));
+
+        fakeFolder.localModifier().rename("source", "target/moved");
+        bool targetQueried = false;
+        fakeFolder.setServerOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            if (request.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray() == "PROPFIND"
+                && request.url().path().endsWith("/target")) {
+                targetQueried = true;
+                return new FakeErrorReply(op, request, nullptr, 403);
+            }
+            return nullptr;
+        });
+        QVERIFY(!fakeFolder.syncOnce());
+        QVERIFY(targetQueried);
+        QVERIFY(fakeFolder.remoteModifier().find("source/payload"));
+
+        fakeFolder.setServerOverride({});
+        QVERIFY(fakeFolder.syncOnce());
+        QVERIFY(fakeFolder.remoteModifier().find("target/moved/payload"));
+        QVERIFY(fakeFolder.remoteModifier().find("target/online-only"));
+        QVERIFY(!fakeFolder.remoteModifier().find("source"));
+    }
+
     void testOnlineOnlyVirtualDirectoryRename()
     {
         FakeFolder fakeFolder{FileInfo{}};

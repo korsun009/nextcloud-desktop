@@ -142,6 +142,18 @@ include(GenerateExportHeader)
 include(GetGitRevisionDescription)
 
 get_git_head_revision(GIT_REFSPEC GIT_SHA1)
+if (NOT GIT_SHA1)
+    # Linked worktrees can keep their refs in the common repository.
+    find_package(Git QUIET)
+    if (GIT_FOUND)
+        execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse --verify HEAD
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            OUTPUT_VARIABLE worktree_revision OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+        if (worktree_revision)
+            set(GIT_SHA1 "${worktree_revision}")
+        endif()
+    endif()
+endif()
 
 add_definitions(
     -DQT_DISABLE_DEPRECATED_BEFORE=0x051200
@@ -295,7 +307,7 @@ add_definitions( -DNOMINMAX )
 # Target Windows 10 or later, matching the documented supported runtime
 # (see README). NTDDI_VERSION is already on Windows 10 2004 (19041), so
 # the previous Windows 7 values for WINVER / _WIN32_WINNT were merely
-# stale — bringing them in line unlocks Win8+ APIs like XAudio2.
+# stale вЂ” bringing them in line unlocks Win8+ APIs like XAudio2.
 add_definitions(-D_WIN32_WINNT=0x0A00)
 add_definitions(-DWINVER=0x0A00)
 add_definitions(-DNTDDI_VERSION=0x0A000004)
