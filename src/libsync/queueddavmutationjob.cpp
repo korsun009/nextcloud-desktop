@@ -186,10 +186,16 @@ bool QueuedDavMutationJob::confirmJournalCommit(bool committed)
             return false;
         }
         auto settings = QSettings(settingsPath(), QSettings::IniFormat);
-        if (settings.value(_settingsKey).toByteArray() != _submissionId) {
+        const auto stored = settings.value(_settingsKey).toByteArray();
+        if (stored != _submissionId && stored != QByteArray(rediscoveredPrefix).append(_submissionId)) {
             return false;
         }
-        settings.setValue(_settingsKey, QByteArray(rediscoveredPrefix).append(_submissionId));
+        // A missing receipt may still belong to an in-flight request. A completed
+        // move whose source reappeared is final: any newly discovered move is a
+        // distinct intent. Both must pass the server's guarded replay checks.
+        const auto nextId = _phase == Phase::VerifyRecoveredSource
+            ? QUuid::createUuid().toByteArray(QUuid::WithoutBraces) : _submissionId;
+        settings.setValue(_settingsKey, QByteArray(rediscoveredPrefix).append(nextId));
         settings.sync();
         _needRediscoveryAck = false;
         return settings.status() == QSettings::NoError;
@@ -368,6 +374,9 @@ bool QueuedDavMutationJob::finished()
             return complete(Outcome::Succeeded);
         }
         if (httpStatus == jsonSuccessStatus) {
+            if (_verb == "MOVE") {
+                return complete(Outcome::Rediscover);
+            }
             _operationError = tr("The source has reappeared since the previous server operation completed.");
             return complete(Outcome::Failed);
         }

@@ -288,12 +288,73 @@ private Q_SLOTS:
         QCOMPARE(requests.last(), uuid);
     }
 
+    void completedMoveCanBeRequestedAgainAfterRediscovery()
+    {
+        FakeFolder folder(FileInfo::A12_B12_C12_S12());
+        QList<QByteArray> submissions;
+        bool moved = false;
+        auto mutation = QNetworkRequest();
+        mutation.setRawHeader("Destination", "/remote.php/dav/files/test/A/renamed");
+        auto makeJob = [&] {
+            return new QueuedDavMutationJob(folder.account(), "MOVE", u"/A/a1"_s, mutation, "00004721ocinstance", this);
+        };
+        folder.setServerOverride([&](auto op, const auto &req, QIODevice *) -> QNetworkReply * {
+            const auto verb = req.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray();
+            if (verb == "OPTIONS") {
+                return discoveryReply(op, req, "server");
+            }
+            if (verb == "MOVE" || verb == "NC-FILE-OP-REPLAY") {
+                submissions.append(req.rawHeader(requestIdHeader));
+                if (submissions.size() > 1) {
+                    moved = verb == "NC-FILE-OP-REPLAY" && req.rawHeader("X-NC-Operation-Replay") == "MOVE"
+                        && req.rawHeader("X-NC-Operation-File-Id") == "4721" && req.rawHeader("Overwrite") == "F";
+                }
+                return new FakeJsonReply(op, req, nullptr, 202);
+            }
+            if (op == QNetworkAccessManager::HeadOperation) {
+                return new FakeJsonReply(op, req, nullptr, moved ? 404 : 200);
+            }
+            if (req.url().path().endsWith(QString::fromLatin1(submissions.first())) || moved) {
+                return new FakeJsonReply(op, req, nullptr, 200, response(u"succeeded"_s));
+            }
+            const auto missing = QJsonDocument(QJsonObject{{u"ocs"_s, QJsonObject{
+                {u"data"_s, QJsonObject{{u"code"_s, u"operation_batch_not_found"_s}}}}}});
+            return new FakeJsonReply(op, req, nullptr, 404, missing);
+        });
+        auto *first = makeJob();
+        first->start();
+        QTRY_COMPARE_EQ(submissions.size(), 1);
+        first->cancel();
+
+        auto *afterReversal = makeJob();
+        auto completion = QSignalSpy(afterReversal, &QueuedDavMutationJob::completed);
+        connect(afterReversal, &QueuedDavMutationJob::completed, this, [&](auto) {
+            QVERIFY(!afterReversal->confirmJournalCommit(false));
+            QVERIFY(afterReversal->confirmJournalCommit(true));
+        });
+        afterReversal->start();
+        QTRY_COMPARE_EQ(completion.size(), 1);
+        QCOMPARE(completion.first().first().value<QueuedDavMutationJob::Outcome>(), QueuedDavMutationJob::Outcome::Rediscover);
+        QCOMPARE(submissions.size(), 1);
+
+        auto *afterDiscovery = makeJob();
+        auto freshCompletion = QSignalSpy(afterDiscovery, &QueuedDavMutationJob::completed);
+        afterDiscovery->start();
+        QTRY_COMPARE_EQ(freshCompletion.size(), 1);
+        QCOMPARE(freshCompletion.first().first().value<QueuedDavMutationJob::Outcome>(), QueuedDavMutationJob::Outcome::Succeeded);
+        QCOMPARE(submissions.size(), 2);
+        QVERIFY(submissions.first() != submissions.last());
+        QVERIFY(moved);
+    }
+
     void lostReceiptRecoversByRequestIdWithoutAnotherMutation_data()
     {
         QTest::addColumn<int>("sourceStatus");
         QTest::addColumn<QueuedDavMutationJob::Outcome>("expected");
         QTest::newRow("source-removed") << 404 << QueuedDavMutationJob::Outcome::Succeeded;
         QTest::newRow("source-reappeared") << 200 << QueuedDavMutationJob::Outcome::Failed;
+        QTest::newRow("source-forbidden") << 403 << QueuedDavMutationJob::Outcome::Unconfirmed;
+        QTest::newRow("source-unavailable") << 503 << QueuedDavMutationJob::Outcome::Unconfirmed;
     }
 
     void lostReceiptRecoversByRequestIdWithoutAnotherMutation()
@@ -318,7 +379,8 @@ private Q_SLOTS:
             return new FakeJsonReply(op, req, nullptr, resumed ? 200 : 404, response(u"succeeded"_s));
         });
         auto makeJob = [&] {
-            return new QueuedDavMutationJob(folder.account(), "DELETE", u"/A/a1"_s, QNetworkRequest(), "00004721ocinstance", this);
+            return new QueuedDavMutationJob(folder.account(), "DELETE", u"/A/a1"_s, QNetworkRequest(), "00004721ocinstance", this,
+                resumed ? std::chrono::milliseconds(1100) : std::chrono::minutes(2));
         };
         auto *first = makeJob();
         first->start();
@@ -335,7 +397,14 @@ private Q_SLOTS:
         second->start();
         QTRY_COMPARE_EQ(completed.size(), 1);
         QCOMPARE(completed.first().first().value<QueuedDavMutationJob::Outcome>(), expected);
-        QCOMPARE(requests.size(), 5);
+        if (expected == QueuedDavMutationJob::Outcome::Unconfirmed) {
+            QVERIFY(requests.size() >= 5);
+            for (auto index = 3; index < requests.size(); ++index) {
+                QVERIFY(requests.at(index).rawHeader(requestIdHeader).isEmpty());
+            }
+        } else {
+            QCOMPARE(requests.size(), 5);
+        }
         QCOMPARE(requests.at(3).url(), requests.at(2).url());
         QCOMPARE(requests.last().url(), requests.at(1).url());
     }
